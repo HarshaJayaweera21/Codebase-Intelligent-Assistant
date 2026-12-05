@@ -1,0 +1,4 @@
+# Local environment overrides can contain credentials.
+.env
+.env.*
+!.env.example
