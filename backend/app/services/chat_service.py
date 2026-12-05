@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
+from sqlite3 import Row
 from typing import Any
 from uuid import uuid4
 
 from app.models.repository import RepositoryProcessingStatus
 from app.persistence.sqlite_database import SQLiteDatabase
+from app.rag.chat_context import (
+    ConversationContext, ConversationSummarizer, ConversationTurn, RECENT_TURNS,
+    SUMMARY_BATCH_TURNS,
+)
 
 
 class ChatNotFoundError(KeyError):
@@ -44,8 +50,11 @@ class ChatDetail:
 
 
 class ChatService:
-    def __init__(self, database: SQLiteDatabase) -> None:
+    def __init__(
+        self, database: SQLiteDatabase, *, summarizer: ConversationSummarizer | None = None,
+    ) -> None:
         self._database = database
+        self._summarizer = summarizer
 
     def list_chats(self) -> list[ChatSummary]:
         with self._database.connect() as connection:
@@ -95,6 +104,66 @@ class ChatService:
             summary=_summary_from_row(chat_row),
             messages=[_message_from_row(row) for row in message_rows],
         )
+
+    def get_conversation_context(self, chat_id: str) -> ConversationContext:
+        with self._database.connect() as connection:
+            connection.execute("BEGIN")
+            checkpoint = connection.execute(
+                """
+                SELECT messages.rowid AS through_message_row, chat_summaries.summary
+                FROM chat_summaries JOIN messages ON message_id = through_message_id
+                WHERE chat_summaries.chat_id = ?
+                """,
+                (chat_id,),
+            ).fetchone()
+            recent = connection.execute(
+                """
+                SELECT rowid, message_id, role, substr(content, 1, 1600) AS content, sources_json
+                FROM messages WHERE chat_id = ? ORDER BY rowid DESC LIMIT ?
+                """,
+                (chat_id, RECENT_TURNS * 2),
+            ).fetchall()
+            context = ConversationContext(
+                recent=tuple(turn for _, turn in _conversation_turns(reversed(recent))),
+                summary=checkpoint["summary"] if checkpoint else "",
+            )
+            if self._summarizer is None or len(context.recent) < RECENT_TURNS:
+                return context
+
+            older = connection.execute(
+                """
+                SELECT message_id, role, substr(content, 1, 1600) AS content, sources_json
+                FROM messages WHERE chat_id = ? AND rowid > ? AND rowid < ?
+                ORDER BY rowid LIMIT ?
+                """,
+                (chat_id, checkpoint["through_message_row"] if checkpoint else 0,
+                 recent[-1]["rowid"], SUMMARY_BATCH_TURNS * 2),
+            ).fetchall()
+
+        turns = _conversation_turns(older)
+        if not turns:
+            return context
+        summary = self._summarizer.summarize(context, tuple(turn for _, turn in turns))
+        if not summary:
+            return context
+
+        # Publish only a newer checkpoint. A concurrent request may already
+        # have compacted this batch while the model was running.
+        with self._database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO chat_summaries(chat_id, through_message_id, summary)
+                SELECT chat_id, message_id, ? FROM messages
+                WHERE chat_id = ? AND message_id = ?
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    through_message_id = excluded.through_message_id,
+                    summary = excluded.summary
+                WHERE (SELECT rowid FROM messages WHERE message_id = excluded.through_message_id)
+                      > (SELECT rowid FROM messages WHERE message_id = chat_summaries.through_message_id)
+                """,
+                (summary, chat_id, turns[-1][0]),
+            )
+        return ConversationContext(recent=context.recent, summary=summary)
 
     def save_exchange(
         self,
@@ -157,6 +226,25 @@ class ChatService:
                 (assistant_message.created_at.isoformat(), chat_id),
             )
         return user_message, assistant_message
+
+
+def _conversation_turns(rows: Iterable[Row]) -> list[tuple[str, ConversationTurn]]:
+    turns: list[tuple[str, ConversationTurn]] = []
+    question = None
+    for row in rows:
+        if row["role"] == "user":
+            question = row["content"]
+        elif row["role"] == "assistant" and question is not None:
+            sources = json.loads(row["sources_json"]) if row["sources_json"] else []
+            hints = tuple(dict.fromkeys(
+                value
+                for source in sources[:3]
+                for key in ("symbol_name", "file_path")
+                if isinstance(value := source.get(key), str) and value.strip()
+            ))
+            turns.append((row["message_id"], ConversationTurn(question, row["content"], hints)))
+            question = None
+    return turns
 
 
 def _summary_from_row(row: object) -> ChatSummary:

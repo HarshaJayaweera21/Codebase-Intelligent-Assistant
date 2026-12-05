@@ -1,6 +1,7 @@
 import unittest
 
 from fastapi import FastAPI
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from app.core.config import Settings
 from app.core.lifespan import create_lifespan
@@ -36,9 +37,8 @@ class FakeVectorStore:
         self.closed = True
 
 
-class FakeChatModel:
-    def __init__(self) -> None:
-        self.closed = False
+class FakeChatModel(FakeListChatModel):
+    closed: bool = False
 
     def close(self) -> None:
         self.closed = True
@@ -171,7 +171,7 @@ class EmbeddingLifespanTests(unittest.IsolatedAsyncioTestCase):
             query_instruction="instruction",
         )
         vector_store = FakeVectorStore()
-        chat_model = FakeChatModel()
+        chat_model = FakeChatModel(responses=["Fixture answer"])
         lifespan = create_lifespan(
             settings_provider=lambda: settings,
             embedding_factory=lambda _: embedding_service,

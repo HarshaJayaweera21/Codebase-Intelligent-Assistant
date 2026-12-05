@@ -43,6 +43,8 @@ def create_gemini_chat_model(settings: Settings) -> BaseChatModel:
         model=settings.gemini_model,
         api_key=api_key,
         thinking_level=settings.gemini_thinking_level,
+        timeout=20,
+        max_retries=0,
         # Gemini 3.6 does not use the older sampling controls. Passing None
         # prevents the LangChain class default from sending a temperature.
         temperature=None,

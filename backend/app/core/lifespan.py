@@ -11,6 +11,8 @@ from app.embeddings.embedding_service import validate_pinecone_dimension
 from app.embeddings.qwen_embeddings import QwenEmbeddings
 from app.llms.gemini_chat_model import create_gemini_chat_model
 from app.persistence.sqlite_database import SQLiteDatabase
+from app.rag.chat_context import ConversationSummarizer
+from app.rag.hybrid_retriever import HybridRetriever
 from app.rag.rag_service import RagService
 from app.services.chat_service import ChatService
 from app.services.repository_lifecycle import RepositoryLifecycleService
@@ -92,6 +94,7 @@ def create_lifespan(
                 raise
         app.state.vector_store = vector_store
         rag_service: RagService | None = None
+        summarizer: ConversationSummarizer | None = None
         if settings.gemini_enabled:
             if vector_store is None:
                 await run_in_threadpool(embedding_service.close)
@@ -104,8 +107,14 @@ def create_lifespan(
                 )
             try:
                 chat_model = chat_model_factory(settings)
+                summarizer = ConversationSummarizer(chat_model)
                 rag_service = RagService(
-                    vector_store=vector_store,
+                    retriever=HybridRetriever(
+                        database,
+                        vector_store,
+                        candidate_multiplier=settings.retrieval_candidate_multiplier,
+                        max_documents=settings.repository_max_chunks,
+                    ),
                     chat_model=chat_model,
                     default_top_k=settings.rag_top_k,
                     max_context_characters=(
@@ -114,6 +123,7 @@ def create_lifespan(
                     stream_retry_attempts=(
                         settings.rag_stream_retry_attempts
                     ),
+                    trace_enabled=settings.rag_trace_enabled,
                 )
             except Exception:
                 await run_in_threadpool(vector_store.close)
@@ -139,7 +149,7 @@ def create_lifespan(
         app.state.repository_job_coordinator = RepositoryJobCoordinator(
             settings.repository_max_concurrent_jobs
         )
-        app.state.chat_service = ChatService(database)
+        app.state.chat_service = ChatService(database, summarizer=summarizer)
         app.state.repository_lifecycle_service = (
             RepositoryLifecycleService(
                 processing_store=processing_store,

@@ -4,11 +4,14 @@ import unittest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from pydantic import Field
 
 from app.api.chat_routes import router as chat_router
 from app.models.repository import RepositoryProcessingStatus
 from app.models.repository_scan import RepositoryScanSummary
 from app.persistence.sqlite_database import SQLiteDatabase
+from app.rag.chat_context import ConversationSummarizer
 from app.services.chat_service import ChatService
 from app.services.repository_processing import RepositoryProcessingStore
 from app.services.repository_service import RepositoryDetails
@@ -24,6 +27,18 @@ def repository_details() -> RepositoryDetails:
         local_path="storage/repositories/repo_1234abcd",
         status="queued",
     )
+
+
+class RecordingSummaryModel(FakeListChatModel):
+    prompts: list[str] = Field(default_factory=list)
+    fail_once: bool = False
+
+    def _call(self, messages, stop=None, run_manager=None, **kwargs):
+        self.prompts.append(messages[0].text)
+        if self.fail_once:
+            self.fail_once = False
+            raise RuntimeError("Provider unavailable")
+        return super()._call(messages, stop, run_manager, **kwargs)
 
 
 class SQLitePersistenceTests(unittest.TestCase):
@@ -105,6 +120,46 @@ class SQLitePersistenceTests(unittest.TestCase):
         self.assertEqual(list_response.json()[0]["message_count"], 2)
         self.assertEqual(detail_response.status_code, 200)
         self.assertEqual(len(detail_response.json()["messages"]), 2)
+
+    def test_langchain_summary_rolls_forward_and_survives_service_recreation(self):
+        repository = repository_details()
+        RepositoryProcessingStore(self.database).create(repository)
+        model = RecordingSummaryModel(responses=["First summary", "Updated summary"], fail_once=True)
+        service = ChatService(self.database, summarizer=ConversationSummarizer(model))
+
+        def add_exchange(index):
+            service.save_exchange(
+                chat_id=repository.chat_id, question=f"Topic {index}?", answer=f"Answer {index} [S1].",
+                sources=[{"file_path": f"topic_{index}.py", "content": "raw code"}],
+            )
+
+        for index in range(5):
+            add_exchange(index)
+        self.assertEqual(service.get_conversation_context(repository.chat_id).summary, "")
+        self.assertEqual(model.prompts, [])
+        add_exchange(5)
+
+        self.assertEqual(service.get_conversation_context(repository.chat_id).summary, "")
+        first = service.get_conversation_context(repository.chat_id)
+        self.assertEqual(first.summary, "First summary")
+        self.assertEqual([turn.question for turn in first.recent], ["Topic 3?", "Topic 4?", "Topic 5?"])
+        self.assertIn("Topic 0?", model.prompts[1])
+        self.assertIn("topic_2.py", model.prompts[1])
+        self.assertNotIn("Topic 3?", model.prompts[1])
+        self.assertNotIn("raw code", model.prompts[1])
+
+        reopened = ChatService(self.database, summarizer=ConversationSummarizer(model))
+        self.assertEqual(reopened.get_conversation_context(repository.chat_id), first)
+        self.assertEqual(len(model.prompts), 2)
+        for index in range(6, 9):
+            add_exchange(index)
+
+        updated = reopened.get_conversation_context(repository.chat_id)
+        self.assertEqual(updated.summary, "Updated summary")
+        self.assertIn("First summary", model.prompts[2])
+        self.assertIn("Topic 3?", model.prompts[2])
+        self.assertNotIn("Topic 0?", model.prompts[2])
+        self.assertEqual(len(reopened.get_chat(repository.chat_id).messages), 18)
 
 
 if __name__ == "__main__":
