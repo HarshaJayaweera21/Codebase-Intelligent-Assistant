@@ -1,4 +1,4 @@
-import type { ChatDetail, RagSource, Repository } from './types'
+import type { ChatDetail, RagSource, Repository, RepositoryTree } from './types'
 
 const API_ROOT = import.meta.env.VITE_API_URL ?? ''
 
@@ -41,6 +41,7 @@ function errorMessage(value: unknown): string | null {
 export const api = {
   listRepositories: () => request<Repository[]>('/api/repositories'),
   repository: (id: string) => request<Repository>(`/api/repositories/${id}/status`),
+  repositoryTree: (id: string) => request<RepositoryTree>(`/api/repositories/${id}/tree`),
   createRepository: (repository_url: string) =>
     request<Pick<Repository, 'repository_id' | 'chat_id' | 'repository_name' | 'repository_owner' | 'repository_url' | 'status'>>('/api/repositories', {
       method: 'POST', body: JSON.stringify({ repository_url }),
@@ -52,9 +53,10 @@ export const api = {
 }
 
 interface StreamHandlers {
+  onStatus?: (phase: string) => void
   onSources: (sources: RagSource[]) => void
   onToken: (text: string) => void
-  onDone: () => void
+  onDone: (answer: string) => void
 }
 
 export async function streamQuestion(
@@ -79,21 +81,31 @@ export async function streamQuestion(
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    buffer += decoder.decode(value, { stream: !done })
-    const blocks = buffer.split('\n\n')
-    buffer = blocks.pop() ?? ''
-    for (const block of blocks) {
-      const event = block.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim()
-      const dataLine = block.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()
-      if (!event || !dataLine) continue
-      const data = JSON.parse(dataLine) as Record<string, unknown>
-      if (event === 'sources') handlers.onSources((data.sources ?? []) as RagSource[])
-      if (event === 'token') handlers.onToken(String(data.text ?? ''))
-      if (event === 'done') handlers.onDone()
-      if (event === 'error') throw new Error(String(data.message ?? 'The answer stream failed.'))
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      buffer += decoder.decode(value, { stream: !done })
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() ?? ''
+      for (const block of blocks) {
+        const event = block.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim()
+        const dataLine = block.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim()
+        if (!event || !dataLine) continue
+        const data = JSON.parse(dataLine) as Record<string, unknown>
+        if (event === 'status' && typeof data.phase === 'string') handlers.onStatus?.(data.phase)
+        if (event === 'sources') handlers.onSources((data.sources ?? []) as RagSource[])
+        if (event === 'token') handlers.onToken(String(data.text ?? ''))
+        if (event === 'done') {
+          handlers.onDone(String(data.answer ?? ''))
+          return
+        }
+        if (event === 'error') {
+          throw new ApiError(String(data.message ?? 'The answer stream failed.'), Number(data.status ?? 500))
+        }
+      }
+      if (done) throw new Error('The answer stream ended before completion. Please try again.')
     }
-    if (done) break
+  } finally {
+    reader.releaseLock()
   }
 }

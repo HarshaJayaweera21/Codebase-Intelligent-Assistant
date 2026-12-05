@@ -32,6 +32,21 @@ export interface Repository {
   error: string | null
 }
 
+export interface RepositoryTreeEntry {
+  path: string
+  name: string
+  entry_type: 'directory' | 'file'
+  language: string | null
+  indexed: boolean
+  size_bytes: number | null
+}
+
+export interface RepositoryTree {
+  repository_id: string
+  entries: RepositoryTreeEntry[]
+  truncated: boolean
+}
+
 export interface SourceRange {
   start_line: number
   end_line: number
