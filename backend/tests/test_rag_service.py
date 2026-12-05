@@ -1,10 +1,16 @@
 from dataclasses import replace
 import json
+from typing import Any
 import unittest
 
 import httpx
 from google.genai.errors import ClientError
 from langchain_core.documents import Document
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableLambda
+from pydantic import Field
 
 from app.rag.chat_context import ConversationContext, ConversationTurn, format_conversation
 from app.rag.hybrid_retriever import SearchScope
@@ -29,7 +35,7 @@ VERIFIED = {"answers_question": True, "supported_claim_numbers": [1]}
 
 
 def refine(query):
-    return {"sufficient": False, "missing_fact": "Authentication check", "refined_query": query}
+    return {"missing_fact": "Authentication check", "query": query}
 
 
 def draft(*ids):
@@ -56,28 +62,49 @@ class FakeRetriever:
         return next(self.results)
 
 
-class FakeModel:
-    def __init__(self, *results):
-        self.results = iter(results)
-        self.calls = []
-        self.system_prompts = []
+class FakeModel(BaseChatModel):
+    results: list[Any]
+    calls: list[str] = Field(default_factory=list)
+    system_prompts: list[str] = Field(default_factory=list)
+    bound_tools: list[Any] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self):
+        return "fixture"
+
+    def bind_tools(self, tools, **kwargs):
+        self.bound_tools = list(tools)
+        return self.bind(**kwargs)
 
     def with_structured_output(self, schema):
-        return self
+        return RunnableLambda(self._next_response)
 
-    def invoke(self, messages):
+    def _next_response(self, messages):
         self.system_prompts.append(messages[0].content)
-        self.calls.append(messages[-1].content)
-        result = next(self.results)
+        self.calls.append(next(message.content for message in messages if isinstance(message, HumanMessage)))
+        result = self.results.pop(0)
         if isinstance(result, Exception):
             raise result
         return result
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        result = self._next_response(messages)
+        if "query" in result:
+            tool_name = "refine_repository_search"
+        elif "claims" in result:
+            tool_name = "AnswerDraft"
+        else:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Unstructured answer"))])
+        message = AIMessage(content="", tool_calls=[{
+            "name": tool_name, "args": result, "id": f"call-{len(self.calls)}",
+        }])
+        return ChatResult(generations=[ChatGeneration(message=message)])
 
 
 class RagServiceTests(unittest.TestCase):
     def set_up_service(self, results, *responses, max_context=20_000, trace_enabled=False):
         self.retriever = FakeRetriever(*results)
-        self.model = FakeModel(*responses)
+        self.model = FakeModel(results=list(responses))
         return RagService(
             retriever=self.retriever, chat_model=self.model, default_top_k=5,
             max_context_characters=max_context,
@@ -179,6 +206,7 @@ class RagServiceTests(unittest.TestCase):
         self.assertIn("Change the search terms or narrow the scope", self.model.system_prompts[0])
         self.assertIn("Follow-up searches remaining: 2", self.model.calls[1])
         self.assertIn("Follow-up searches remaining: 1", self.model.calls[2])
+        self.assertEqual(self.model.system_prompts[0], self.model.system_prompts[1])
         self.assertEqual(result.answer, "The repository registers the build command. [S2]")
 
     def test_refines_once_and_verifies_against_evidence_from_both_searches(self):
@@ -194,6 +222,8 @@ class RagServiceTests(unittest.TestCase):
         )
         self.assertIn(FIRST.document.page_content, self.model.calls[-1])
         self.assertIn(SECOND.document.page_content, self.model.calls[-1])
+        search_tool = next(tool for tool in self.model.bound_tools if getattr(tool, "name", None) == "refine_repository_search")
+        self.assertNotIn("repository_id", search_tool.tool_call_schema.model_json_schema()["properties"])
         self.assertTrue(result.answer.endswith("[S1] [S2]"))
         self.assertEqual([source.citation_id for source in result.sources], ["S1", "S2"])
 
@@ -292,6 +322,62 @@ class RagServiceTests(unittest.TestCase):
         result = service.answer("repo_a", "What is this project ?")
         self.assertEqual(result.sources[0].vector_id, SECOND.vector_id)
         self.assertEqual(len(self.model.calls), 2)
+
+    def test_overview_and_architecture_question_retrieves_both_before_drafting(self):
+        overview = document("overview", "A tool for importing weather observations.")
+        connection = document("connection", "def start(): feed.subscribe(store.record)")
+        service = self.set_up_service(
+            [[overview], [connection]],
+            {"claims": [
+                {"text": "The project imports weather observations.", "evidence_ids": ["S1"]},
+                {"text": "It registers the recorder as the feed callback.", "evidence_ids": ["S2"]},
+            ]},
+            {"answers_question": True, "supported_claim_numbers": [1, 2]},
+            trace_enabled=True,
+        )
+        self.retriever.overview_results = [overview]
+        question = "What does this project do, and how do the feed and store work together?"
+        progress = []
+        with self.assertLogs("uvicorn.error.rag", level="INFO") as captured:
+            result = service.answer("repo_weather", question, on_progress=progress.append)
+
+        self.assertEqual(self.retriever.calls, [
+            ("repo_weather", "What does this project do", 5),
+            ("repo_weather", "how do the feed and store work together?", 5),
+        ])
+        self.assertEqual(progress, ["searching", "drafting", "verifying"])
+        self.assertEqual([source.vector_id for source in result.sources], ["overview", "connection"])
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertIn(question, self.model.calls[0])
+        self.assertIn("Follow-up searches remaining: 1", self.model.calls[0])
+        self.assertEqual(json.loads(captured.output[-1].split("RAG_TRACE ", 1)[1])["refinements"], 0)
+
+    def test_multi_part_search_can_refine_when_initial_searches_overlap(self):
+        queue = document("queue", "def submit(job): queue.push(job)")
+        completion = document("completion", "def complete(job): history.record(job)")
+        service = self.set_up_service(
+            [[queue], [queue], [completion]], refine("history record"),
+            {"claims": [
+                {"text": "Submit pushes the job to the queue.", "evidence_ids": ["S1"]},
+                {"text": "Completion records the job in history.", "evidence_ids": ["S2"]},
+            ]},
+            {"answers_question": True, "supported_claim_numbers": [1, 2]},
+        )
+
+        result = service.answer("repo_jobs", "How are jobs queued? Where are completed jobs recorded?")
+
+        self.assertEqual([call[1] for call in self.retriever.calls], [
+            "How are jobs queued", "Where are completed jobs recorded?", "history record",
+        ])
+        self.assertEqual([source.vector_id for source in result.sources], ["queue", "completion"])
+
+    def test_single_question_about_collaborating_components_stays_together(self):
+        service = self.set_up_service([[FIRST]], draft("S1"), VERIFIED)
+        question = "How do the login service and authentication provider work together?"
+
+        service.answer("repo_a", question)
+
+        self.assertEqual(self.retriever.calls, [("repo_a", question, 5)])
 
     def test_scoped_refinement_can_repeat_text_with_a_new_scope(self):
         service = self.set_up_service(
