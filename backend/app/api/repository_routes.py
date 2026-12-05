@@ -7,6 +7,9 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from pathlib import Path
 import re
+from typing import Literal
+
+from pydantic import BaseModel
 
 from app.models.repository import (
     RepositoryCreateRequest,
@@ -34,6 +37,7 @@ from app.models.repository_file import RepositoryFilePreview
 from app.services.repository_scanner import create_file_previews
 from app.rag.document_processor import create_langchain_documents
 from app.services.repository_scanner import scan_repository
+from app.services.repository_tree import build_repository_tree
 from app.rag.chunking_router import (
     chunk_repository_file,
     chunk_repository_files,
@@ -46,6 +50,21 @@ router = APIRouter(
     tags=["Repositories"],
 )
 REPOSITORY_ID_PATTERN = re.compile(r"^repo_[a-f0-9]{8}$")
+
+
+class RepositoryTreeEntryResponse(BaseModel):
+    path: str
+    name: str
+    entry_type: Literal["directory", "file"]
+    language: str | None
+    indexed: bool
+    size_bytes: int | None
+
+
+class RepositoryTreeResponse(BaseModel):
+    repository_id: str
+    entries: list[RepositoryTreeEntryResponse]
+    truncated: bool
 
 
 @router.get("", response_model=list[RepositoryStatusResponse])
@@ -122,6 +141,40 @@ async def get_repository_processing_status(
             detail="Repository processing job was not found.",
         )
     return _record_to_response(record)
+
+
+@router.get(
+    "/{repository_id}/tree",
+    response_model=RepositoryTreeResponse,
+)
+async def get_repository_tree(
+    repository_id: str,
+    request: Request,
+) -> RepositoryTreeResponse:
+    record = await _require_record(request, repository_id)
+    if record.status is not RepositoryProcessingStatus.READY:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Repository tree is available after analysis completes.",
+        )
+    try:
+        tree = await run_in_threadpool(
+            build_repository_tree,
+            Path(record.local_path),
+        )
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The local repository copy is unavailable.",
+        ) from error
+    return RepositoryTreeResponse(
+        repository_id=repository_id,
+        entries=[
+            RepositoryTreeEntryResponse(**entry.__dict__)
+            for entry in tree.entries
+        ],
+        truncated=tree.truncated,
+    )
 
 
 @router.post(
@@ -323,6 +376,7 @@ async def preview_repository_files(
 @router.get("/preview-documents")
 async def preview_langchain_documents(
     repository_id: str,
+    request: Request,
 ) -> list[dict]:
     repository_path = (
         Path("storage/repositories") / repository_id
@@ -331,6 +385,9 @@ async def preview_langchain_documents(
     scan_result = scan_repository(repository_path)
 
     chunks = chunk_repository_files(repository_id, scan_result.files)
+    vector_store = getattr(request.app.state, "vector_store", None)
+    if vector_store is not None:
+        chunks = await run_in_threadpool(vector_store.prepare_chunks, chunks)
     documents = create_langchain_documents(chunks)
 
     return [
@@ -346,6 +403,7 @@ async def preview_langchain_documents(
 async def preview_code_chunks(
     repository_id: str,
     file_path: str,
+    request: Request,
 ) -> list[dict]:
     repository_path = (
         Path("storage/repositories")
@@ -385,6 +443,9 @@ async def preview_code_chunks(
         repository_id=repository_id,
         repository_file=repository_file,
     )
+    vector_store = getattr(request.app.state, "vector_store", None)
+    if vector_store is not None:
+        chunks = await run_in_threadpool(vector_store.prepare_chunks, chunks)
 
     return [
         {
