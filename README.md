@@ -36,7 +36,8 @@ flowchart TD
     end
 
     subgraph Answering[Agentic question answering]
-        Question["Question and conversation context"] --> Search["Search the active repository"]
+        Question["Question and conversation context"] --> Plan["Split clearly separate questions for retrieval"]
+        Plan --> Search["Search the active repository"]
         Search --> BM25["BM25 keyword search"]
         Search --> Vector["Qwen query embedding and cosine search"]
         BM25 --> RRF["Combine ranked results with RRF"]
@@ -55,7 +56,7 @@ flowchart TD
     Pinecone -.-> Vector
 ```
 
-The agent uses **Gemini LLM** to draft and check answers and to propose a narrower search when evidence is missing. The backend executes the search and enforces one initial search plus up to two refinements. It stops early if a query repeats or a search adds no new chunks. **Reciprocal Rank Fusion (RRF)** combines the BM25 and cosine search rankings before the excerpts reach the agent.
+The backend uses LangChain’s `create_agent` to give one **Gemini-powered agent** a read-only tool for refining repository searches. The agent uses one system prompt that covers grounding, search refinement, drafting, and verification. The backend allows up to three searches per question. When it detects two clearly separate questions in one message, it searches each part before drafting and reserves the third search for a missing fact. **Reciprocal Rank Fusion (RRF)** combines BM25 and cosine rankings for each search. The agent sees evidence from both parts within the same context limit and answers the original question. A separate verification pass checks the draft before streaming using the same system prompt.
 
 Chat context helps resolve follow-ups such as “Explain it in detail.” The system retains the latest three question-and-answer exchanges and uses LangChain’s `SummarizationMiddleware` to compact older turns when the history crosses a threshold. SQLite keeps the full transcript and a rolling summary. Current repository excerpts supply the evidence for new answers. [LangChain short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory#summarize-messages)
 
