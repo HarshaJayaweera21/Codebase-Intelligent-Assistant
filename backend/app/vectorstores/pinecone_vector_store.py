@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -10,7 +10,11 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 
 from app.core.config import Settings
-from app.embeddings.embedding_service import validate_embedding_vectors
+from app.embeddings.embedding_service import (
+    fit_chunks_to_embedding_budget,
+    validate_embedding_vectors,
+)
+from app.models.code_chunk import CodeChunk
 from app.rag.retrieval_text import (
     build_document_embedding_text,
     build_query_embedding_text,
@@ -35,6 +39,10 @@ class PineconeIndex(Protocol):
     def query(self, **kwargs: Any) -> Any: ...
 
     def delete(self, **kwargs: Any) -> Any: ...
+
+    def list(self, **kwargs: Any) -> Iterator[Any]: ...
+
+    def fetch(self, **kwargs: Any) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,8 @@ class PineconeVectorStore:
         max_chunks_per_file: int = 2,
         max_upsert_payload_bytes: int = 750_000,
         client: Any | None = None,
+        count_embedding_tokens: Callable[[str], int] | None = None,
+        chunk_token_limit: int = 800,
     ) -> None:
         self._index = index
         self._embeddings = embeddings
@@ -79,6 +89,18 @@ class PineconeVectorStore:
         self.diversity_weight = diversity_weight
         self.max_chunks_per_file = max_chunks_per_file
         self.max_upsert_payload_bytes = max_upsert_payload_bytes
+        self._count_embedding_tokens = count_embedding_tokens
+        self._chunk_token_limit = chunk_token_limit
+
+    def prepare_chunks(self, chunks: list[CodeChunk]) -> list[CodeChunk]:
+        """Finalize chunks before sharing the same documents with both indexes."""
+        if self._count_embedding_tokens is None:
+            return chunks
+        return fit_chunks_to_embedding_budget(
+            chunks,
+            count_tokens=self._count_embedding_tokens,
+            token_limit=self._chunk_token_limit,
+        )
 
     def index_documents(
         self,
@@ -146,33 +168,12 @@ class PineconeVectorStore:
         top_k: int = 5,
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[RetrievedDocument]:
-        namespace = _require_repository_id(repository_id)
-        if not query.strip():
-            raise ValueError("query must not be empty")
         if top_k <= 0:
             raise ValueError("top_k must be greater than zero")
-
-        query_vector = self._embeddings.embed_query(
-            build_query_embedding_text(query)
-        )
-        validated_query = validate_embedding_vectors(
-            [query_vector],
-            expected_count=1,
-            expected_dimension=self.dimension,
-        )[0]
         candidate_count = min(100, max(top_k, top_k * self.candidate_multiplier))
-        response = self._index.query(
-            vector=validated_query,
-            top_k=candidate_count,
-            namespace=namespace,
-            filter=metadata_filter,
-            include_values=False,
-            include_metadata=True,
+        candidates = self.search_dense(
+            repository_id, query, top_k=candidate_count, metadata_filter=metadata_filter
         )
-
-        candidates = [
-            _match_to_retrieved_document(match) for match in response.matches
-        ]
         reranked = [self._rerank(query, candidate) for candidate in candidates]
         reranked = _deduplicate_candidates(reranked)
         minimum_structural_score = minimum_structural_relevance(query)
@@ -196,6 +197,49 @@ class PineconeVectorStore:
             diversity_weight=self.diversity_weight,
             max_chunks_per_file=self.max_chunks_per_file,
         )
+
+    def search_dense(
+        self,
+        repository_id: str,
+        query: str,
+        *,
+        top_k: int,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[RetrievedDocument]:
+        namespace = _require_repository_id(repository_id)
+        if not query.strip():
+            raise ValueError("query must not be empty")
+        query_vector = self._embeddings.embed_query(build_query_embedding_text(query))
+        vector = validate_embedding_vectors(
+            [query_vector], expected_count=1, expected_dimension=self.dimension
+        )[0]
+        response = self._index.query(
+            vector=vector,
+            top_k=top_k,
+            namespace=namespace,
+            filter=metadata_filter,
+            include_values=False,
+            include_metadata=True,
+        )
+        return [_match_to_retrieved_document(match) for match in response.matches]
+
+    def list_indexed_documents(
+        self, repository_id: str, *, max_documents: int,
+    ) -> Iterator[tuple[str, Document]]:
+        namespace = _require_repository_id(repository_id)
+        count = 0
+        for page in self._index.list(namespace=namespace, limit=50, timeout=15):
+            ids = [item.id for item in page.vectors]
+            if not ids:
+                continue
+            count += len(ids)
+            if count > max_documents:
+                raise RuntimeError("Existing index exceeds the repository chunk limit.")
+            vectors = self._index.fetch(ids=ids, namespace=namespace, timeout=15).vectors
+            for chunk_id in ids:
+                if chunk_id not in vectors:
+                    raise RuntimeError("Repository index changed during keyword backfill.")
+                yield chunk_id, _decode_document(chunk_id, vectors[chunk_id].metadata)
 
     def _rerank(
         self,
@@ -302,6 +346,12 @@ def create_pinecone_vector_store(
         diversity_weight=settings.retrieval_diversity_weight,
         max_chunks_per_file=settings.retrieval_max_chunks_per_file,
         client=client,
+        count_embedding_tokens=getattr(embeddings, "count_tokens", None),
+        chunk_token_limit=min(
+            settings.embedding_chunk_token_limit,
+            settings.embedding_n_ctx,
+            settings.embedding_n_batch,
+        ),
     )
 
 
@@ -382,20 +432,6 @@ def _build_upsert_batches(
 
 
 def _match_to_retrieved_document(match: Any) -> RetrievedDocument:
-    metadata = dict(match.metadata or {})
-    content = str(metadata.pop("content", ""))
-    serialized_metadata = metadata.pop("document_metadata_json", "{}")
-    try:
-        document_metadata = json.loads(str(serialized_metadata))
-    except (TypeError, json.JSONDecodeError) as error:
-        raise RuntimeError(
-            f"Pinecone vector '{match.id}' contains invalid document metadata."
-        ) from error
-    if not isinstance(document_metadata, dict):
-        raise RuntimeError(
-            f"Pinecone vector '{match.id}' contains invalid document metadata."
-        )
-
     return RetrievedDocument(
         vector_id=str(match.id),
         score=float(match.score),
@@ -403,11 +439,26 @@ def _match_to_retrieved_document(match: Any) -> RetrievedDocument:
         lexical_score=0.0,
         exact_match_score=0.0,
         structural_score=0.0,
-        document=Document(
-            page_content=content,
-            metadata=document_metadata,
-        ),
+        document=_decode_document(str(match.id), match.metadata),
     )
+
+
+def _decode_document(vector_id: str, values: Mapping[str, Any] | None) -> Document:
+    metadata = dict(values or {})
+    content = str(metadata.pop("content", ""))
+    serialized_metadata = metadata.pop("document_metadata_json", "{}")
+    try:
+        document_metadata = json.loads(str(serialized_metadata))
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Pinecone vector '{vector_id}' contains invalid document metadata."
+        ) from error
+    if not isinstance(document_metadata, dict):
+        raise RuntimeError(
+            f"Pinecone vector '{vector_id}' contains invalid document metadata."
+        )
+
+    return Document(page_content=content, metadata=document_metadata)
 
 
 def _deduplicate_candidates(

@@ -13,6 +13,8 @@ from app.embeddings.embedding_service import validate_embedding_vectors
 class LlamaEmbeddingModel(Protocol):
     def n_embd(self) -> int: ...
 
+    def tokenize(self, text: bytes) -> list[int]: ...
+
     def embed(
         self,
         input: list[str],
@@ -118,6 +120,12 @@ class QwenEmbeddings(Embeddings):
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._embed_texts(texts)
+
+    def count_tokens(self, text: str) -> int:
+        """Count with the same tokenizer and defaults used by llama.cpp embed."""
+        with self._inference_lock:
+            model = self._require_open_model()
+            return len(model.tokenize(text.encode("utf-8")))
 
     def embed_query(self, text: str) -> list[float]:
         return self._embed_texts([self.format_query(text)])[0]

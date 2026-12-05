@@ -96,6 +96,9 @@ def split_text_offsets(
         offsets.append((start, end))
         if end >= len(content):
             break
+        if overlap_chars == 0:
+            start = end
+            continue
 
         overlap_target = max(start + 1, end - overlap_chars)
         next_start = find_safe_overlap_start(

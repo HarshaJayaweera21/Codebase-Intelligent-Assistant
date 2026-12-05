@@ -278,21 +278,23 @@ def create_context_content(
     node: Node,
     source_bytes: bytes,
     profile: LanguageProfile,
+    *,
+    declaration: Node,
 ) -> tuple[str, tuple[SourceRange, ...]]:
     body_node = find_context_body(node)
     if body_node is None:
-        return get_node_text(node, source_bytes), (get_node_source_range(node),)
+        return get_node_text(declaration, source_bytes), (get_node_source_range(declaration),)
 
     content_parts: list[str] = []
     source_ranges: list[SourceRange] = []
 
-    header = source_bytes[node.start_byte : body_node.start_byte].decode("utf-8").rstrip()
+    header = source_bytes[declaration.start_byte : body_node.start_byte].decode("utf-8").rstrip()
     if header:
         content_parts.append(header)
         source_ranges.append(
             SourceRange(
-                start_line=node.start_point.row + 1,
-                end_line=max(node.start_point.row + 1, body_node.start_point.row),
+                start_line=declaration.start_point.row + 1,
+                end_line=declaration.start_point.row + 1 + header.count("\n"),
             )
         )
 
@@ -360,12 +362,18 @@ def create_structural_chunk(
     profile: LanguageProfile,
 ) -> CodeChunk | None:
     chunk_type = classify_structural_node(node, profile, source_bytes)
+    # Python's decorator wraps the AST declaration. Keep it in the evidence
+    # while using the inner declaration to identify and classify the symbol.
+    parent = node.parent
+    declaration = parent if parent is not None and parent.type == "decorated_definition" else node
 
     if node.type in profile.context_node_types or chunk_type.endswith("_context"):
-        content, source_ranges = create_context_content(node, source_bytes, profile)
+        content, source_ranges = create_context_content(
+            node, source_bytes, profile, declaration=declaration,
+        )
     else:
-        content = get_node_text(node, source_bytes)
-        source_ranges = (get_node_source_range(node),)
+        content = get_node_text(declaration, source_bytes)
+        source_ranges = (get_node_source_range(declaration),)
 
     if not content.strip():
         return None
@@ -376,8 +384,8 @@ def create_structural_chunk(
         language=repository_file.language,
         chunk_type=chunk_type,
         symbol_name=get_symbol_name(node, source_bytes),
-        symbol_start_line=node.start_point.row + 1,
-        symbol_end_line=get_node_end_line(node),
+        symbol_start_line=declaration.start_point.row + 1,
+        symbol_end_line=get_node_end_line(declaration),
         source_ranges=source_ranges,
         content=content,
     )

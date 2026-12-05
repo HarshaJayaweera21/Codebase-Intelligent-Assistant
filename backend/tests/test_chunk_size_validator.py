@@ -1,9 +1,12 @@
 import unittest
 
+from app.embeddings.embedding_service import fit_chunks_to_embedding_budget
 from app.models.code_chunk import CodeChunk, SourceRange
 from app.models.repository_file import RepositoryFile
 from app.rag.chunk_size_validator import enforce_chunk_size
 from app.rag.chunking_router import chunk_repository_file
+from app.rag.document_processor import code_chunk_to_document
+from app.rag.retrieval_text import build_document_embedding_text
 
 
 def code_chunk(
@@ -24,6 +27,20 @@ def code_chunk(
 
 
 class ChunkSizeValidatorTests(unittest.TestCase):
+    def test_embedding_budget_counts_metadata_and_preserves_unicode(self):
+        original = code_chunk("漢" * 100, (SourceRange(7, 7),))
+
+        def input_size(chunk):
+            return len(build_document_embedding_text(code_chunk_to_document(chunk)))
+
+        limit = input_size(original) - 45
+        parts = fit_chunks_to_embedding_budget([original], count_tokens=len, token_limit=limit)
+
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(input_size(part) <= limit for part in parts))
+        self.assertEqual("".join(part.content for part in parts), original.content)
+        self.assertTrue(all(part.source_ranges == original.source_ranges for part in parts))
+
     def test_contiguous_chunk_is_split_with_narrowed_ranges(self):
         content = "\n".join(f"line {index}: " + "x" * 20 for index in range(10))
         original = code_chunk(content, (SourceRange(10, 19),))

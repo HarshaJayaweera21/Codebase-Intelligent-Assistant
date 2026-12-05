@@ -12,6 +12,8 @@ import stat
 from threading import BoundedSemaphore, Lock, Thread
 from typing import TYPE_CHECKING, Callable
 
+from langchain_core.documents import Document
+
 from app.core.config import Settings
 from app.core.exceptions import (
     RepositoryCloneError,
@@ -22,9 +24,10 @@ from app.models.repository import RepositoryProcessingStatus
 from app.models.repository_scan import RepositoryScanSummary
 from app.rag.chunking_router import chunk_repository_files
 from app.rag.document_processor import create_langchain_documents
+from app.rag.hybrid_retriever import write_lexical_index
 from app.services.repository_scanner import scan_repository
 from app.services.repository_service import RepositoryDetails, clone_repository
-from app.vectorstores.pinecone_vector_store import PineconeVectorStore
+from app.vectorstores.pinecone_vector_store import PineconeVectorStore, create_vector_id
 
 if TYPE_CHECKING:
     from app.persistence.sqlite_database import SQLiteDatabase
@@ -369,6 +372,7 @@ class RepositoryProcessingStore:
         scan_summary: RepositoryScanSummary | None = None,
         chunk_count: int | None = None,
         indexed_document_count: int | None = None,
+        indexed_documents: list[Document] | None = None,
     ) -> RepositoryProcessingRecord:
         with self._lock:
             current = self._require(repository_id)
@@ -390,7 +394,7 @@ class RepositoryProcessingStore:
                 error=None,
             )
             if self._database is not None:
-                self._update_database_record(record)
+                self._update_database_record(record, indexed_documents=indexed_documents)
                 return record
             self._records[repository_id] = record
             return record
@@ -434,6 +438,8 @@ class RepositoryProcessingStore:
     def _update_database_record(
         self,
         record: RepositoryProcessingRecord,
+        *,
+        indexed_documents: list[Document] | None = None,
     ) -> None:
         scan_summary_json = (
             record.scan_summary.model_dump_json()
@@ -461,6 +467,19 @@ class RepositoryProcessingStore:
                     record.repository_id,
                 ),
             )
+            if indexed_documents is not None:
+                write_lexical_index(
+                    connection,
+                    record.repository_id,
+                    ((create_vector_id(document), document) for document in indexed_documents),
+                )
+            elif record.status in {
+                RepositoryProcessingStatus.QUEUED, RepositoryProcessingStatus.FAILED
+            }:
+                connection.execute(
+                    "DELETE FROM repository_lexical_indexes WHERE repository_id = ?",
+                    (record.repository_id,),
+                )
 
 
 def _record_from_row(row: object) -> RepositoryProcessingRecord:
@@ -581,6 +600,7 @@ def _run_repository_pipeline(
                 repository.repository_id,
                 scan_result.files,
             )
+            chunks = vector_store.prepare_chunks(chunks)
             if len(chunks) > limits.max_chunks:
                 raise RepositoryLimitError(
                     f"Repository produced {len(chunks)} chunks, exceeding the "
@@ -611,6 +631,7 @@ def _run_repository_pipeline(
                 repository.repository_id,
                 RepositoryProcessingStatus.READY,
                 indexed_document_count=indexed_document_count,
+                indexed_documents=documents,
             )
         except Exception as error:
             logger.exception(

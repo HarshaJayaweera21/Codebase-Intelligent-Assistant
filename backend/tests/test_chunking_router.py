@@ -38,6 +38,29 @@ class ChunkingRouterTests(unittest.TestCase):
         self.assertEqual(chunks[0].chunk_type, "markdown_section")
         self.assertEqual(chunks[0].symbol_name, "Guide")
 
+    def test_decorated_function_keeps_registration_and_source_range(self):
+        content = (
+            '# Comment\n@mcp.tool(name="read_contents")\n'
+            'def read_document():\n    return ""\n'
+        )
+        function, = chunk_repository_file(
+            "repo_router", repository_file("Python", content, "server.py")
+        )
+
+        self.assertEqual(function.symbol_name, "read_document")
+        self.assertIn('@mcp.tool(name="read_contents")', function.content)
+        source_range, = function.source_ranges
+        self.assertEqual((source_range.start_line, source_range.end_line), (2, 4))
+
+    def test_code_with_only_project_constants_keeps_source_lines(self):
+        chunks = chunk_repository_file(
+            "repo_router",
+            repository_file("Python", 'PROJECT_NAME = "Example"\n', "projectConfig.py"),
+        )
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("PROJECT_NAME", chunks[0].content)
+        self.assertEqual(chunks[0].source_ranges[0].start_line, 1)
+
     def test_routes_json_and_filename_specific_json_formats(self):
         for language, path in (
             ("JSON", "config.json"),

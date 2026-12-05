@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     embedding_n_gpu_layers: int = -1
     embedding_n_ctx: int = 4096
     embedding_n_batch: int = 1024
+    embedding_chunk_token_limit: int = 800
     embedding_batch_size: int = 4
     embedding_dimension: int = 2560
     embedding_query_instruction: str = DEFAULT_QUERY_INSTRUCTION
@@ -54,6 +55,7 @@ class Settings(BaseSettings):
     rag_max_context_characters: int = 20_000
     rag_max_question_characters: int = 4_000
     rag_stream_retry_attempts: int = 2
+    rag_trace_enabled: bool = False
     database_path: Path = Path("storage/codebase_assistant.db")
     cors_allowed_origins: str = (
         "http://localhost:5173,http://127.0.0.1:5173"
@@ -67,6 +69,7 @@ class Settings(BaseSettings):
     @field_validator(
         "embedding_n_ctx",
         "embedding_n_batch",
+        "embedding_chunk_token_limit",
         "embedding_batch_size",
         "embedding_dimension",
         "pinecone_index_dimension",

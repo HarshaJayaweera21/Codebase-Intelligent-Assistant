@@ -26,6 +26,9 @@ class FakePipelineVectorStore:
         self.indexed_repository_id: str | None = None
         self.deleted_repository_ids: list[str] = []
 
+    def prepare_chunks(self, chunks):
+        return chunks
+
     def index_documents(
         self,
         repository_id,

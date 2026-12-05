@@ -1,10 +1,48 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from langchain_core.embeddings import Embeddings
 
+from app.models.code_chunk import CodeChunk
+from app.rag.chunk_size_validator import split_oversized_chunk
+from app.rag.document_processor import code_chunk_to_document
+from app.rag.retrieval_text import build_document_embedding_text
+
 
 class EmbeddingValidationError(RuntimeError):
     """Raised when an embedding implementation returns invalid vectors."""
+
+
+def fit_chunks_to_embedding_budget(
+    chunks: list[CodeChunk],
+    *,
+    count_tokens: Callable[[str], int],
+    token_limit: int,
+) -> list[CodeChunk]:
+    """Check the complete embedding input, including its metadata header."""
+    if token_limit <= 0:
+        raise ValueError("The embedding token limit must be positive.")
+
+    fitted: list[CodeChunk] = []
+    for chunk in chunks:
+        pending = [chunk]
+        while pending:
+            part = pending.pop()
+            text = build_document_embedding_text(code_chunk_to_document(part))
+            tokens = count_tokens(text)
+            if tokens <= token_limit:
+                fitted.append(part)
+                continue
+
+            content_length = len(part.content)
+            if content_length <= 1 or not part.content.strip():
+                raise EmbeddingValidationError(
+                    f"The embedding token budget is too small for {part.file_path}."
+                )
+            # Use the native splitter for high-token text and recheck each piece.
+            max_chars = max(1, int(content_length * min(0.75, token_limit / tokens)))
+            pending.extend(reversed(split_oversized_chunk(part, max_chars, overlap_chars=0)))
+    return fitted
 
 
 def validate_pinecone_dimension(

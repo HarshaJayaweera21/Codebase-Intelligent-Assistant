@@ -48,6 +48,28 @@ CREATE INDEX IF NOT EXISTS idx_chats_updated_at
     ON chats(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_created
     ON messages(chat_id, created_at, message_id);
+
+CREATE TABLE IF NOT EXISTS chat_summaries (
+    chat_id TEXT PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE,
+    through_message_id TEXT NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repository_lexical_indexes (
+    repository_id TEXT PRIMARY KEY REFERENCES repositories(repository_id)
+        ON DELETE CASCADE
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS repository_chunks_fts USING fts5(
+    repository_id, chunk_id UNINDEXED, content, identifiers,
+    metadata UNINDEXED
+);
+
+CREATE TRIGGER IF NOT EXISTS delete_repository_lexical_chunks
+AFTER DELETE ON repository_lexical_indexes
+BEGIN
+    DELETE FROM repository_chunks_fts WHERE repository_id = old.repository_id;
+END;
 """
 
 

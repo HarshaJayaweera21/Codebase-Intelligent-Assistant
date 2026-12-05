@@ -60,6 +60,8 @@ def chunk_repository_file(
 ) -> list[CodeChunk]:
     if repository_file.language in LANGUAGE_PROFILES:
         chunks = chunk_code_file(repository_id, repository_file)
+        if not chunks:
+            chunks = chunk_cohesive_file(repository_id, repository_file)
     else:
         chunker = STRUCTURED_FILE_CHUNKERS.get(repository_file.language)
         if chunker is None:

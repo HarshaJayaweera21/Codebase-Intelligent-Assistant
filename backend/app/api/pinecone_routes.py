@@ -94,7 +94,9 @@ async def index_repository(
 
     def scan_chunk_and_index() -> int:
         scan_result = scan_repository(repository_path)
-        chunks = chunk_repository_files(payload.repository_id, scan_result.files)
+        chunks = vector_store.prepare_chunks(
+            chunk_repository_files(payload.repository_id, scan_result.files)
+        )
         documents = create_langchain_documents(chunks)
         return vector_store.index_documents(
             payload.repository_id,
